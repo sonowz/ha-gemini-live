@@ -14,7 +14,15 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
         in {
-          default = pkgs.runCommand "gemini_live" {} ''
+          default = pkgs.runCommand "gemini_live" {
+            domain = "gemini_live";
+            isHomeAssistantComponent = true;
+            propagatedBuildInputs = [ ];
+            passthru = {
+              domain = "gemini_live";
+              isHomeAssistantComponent = true;
+            };
+          } ''
             mkdir -p $out/custom_components
             cp -r ${./custom_components/gemini_live} $out/custom_components/gemini_live
           '';
