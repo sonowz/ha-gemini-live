@@ -18,7 +18,6 @@ from homeassistant.components.stt import (
     AudioChannels,
     AudioCodecs,
     AudioFormats,
-    AudioMetadata,
     AudioSampleRates,
     SpeechMetadata,
     SpeechResult,
