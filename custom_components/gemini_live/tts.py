@@ -1,10 +1,12 @@
-"""Text-to-Speech platform for Gemini Live."""
+"""Text-to-Speech platform for Gemini Live over WebSocket."""
+
+from __future__ import annotations
 
 import asyncio
-import io
-import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
+import io
+import logging
 from typing import Any
 import wave
 
@@ -24,21 +26,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .compat import supports_tts_interruption
 from .const import (
-    CONF_PROVIDER,
-    CONF_ENABLE_SOUND_RESPONSES,
+    CONF_NATIVE_RATE_OUTPUT,
     CONF_SUPPORT_BARGE_IN,
-    DEFAULT_ENABLE_SOUND_RESPONSES,
+    DEFAULT_NATIVE_RATE_OUTPUT,
+    DEFAULT_SUPPORT_BARGE_IN,
     DOMAIN,
     GEMINI_TURN_STORE_KEY,
-    PROVIDER_GEMINI,
-    PROVIDER_OPENAI,
-    PROVIDER_QWEN,
-    PROVIDER_ELEVENLABS,
-    ELEVENLABS_SUPPORTED_LANGUAGES,
-    QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
-from .runtime import AudioStream
+from .runtime import AudioStream, TurnStore
 from .utils import pcm_to_wav, streaming_wav_header
 
 # Live providers produce 24 kHz, 16-bit mono PCM.
@@ -53,28 +49,11 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Gemini Live TTS platform."""
-    config = {**config_entry.data, **config_entry.options}
-    provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
-    entity_class = {
-        PROVIDER_OPENAI: GPTRealtimeTTS,
-        PROVIDER_QWEN: QwenRealtimeTTS,
-        PROVIDER_ELEVENLABS: ElevenLabsAgentsTTS,
-    }.get(provider, GeminiLiveTTS)
-    async_add_entities([entity_class(config_entry)])
+    async_add_entities([GeminiLiveTTS(config_entry)])
 
 
 class GeminiLiveTTS(TextToSpeechEntity):
-    """Gemini Live TTS Entity.
-
-    This entity does NOT synthesise audio itself. Instead, it retrieves or
-    streams the native audio from the Gemini Live turn handled by the STT
-    stage of the same pipeline run.
-
-    The conversation text is always delivered via the
-    `gemini_live_conversation_entry` event fired by conversation.py. If no
-    cached audio is available, a short silence lets the pipeline complete
-    cleanly.
-    """
+    """Gemini Live TTS Entity retrieving native audio from the turn store."""
 
     _attr_should_poll = False
     integration_domain = DOMAIN
@@ -87,11 +66,10 @@ class GeminiLiveTTS(TextToSpeechEntity):
         self.entry = entry
         config = {**entry.data, **entry.options}
         self._support_barge_in = bool(
-            config.get(CONF_SUPPORT_BARGE_IN, False)
+            config.get(CONF_SUPPORT_BARGE_IN, DEFAULT_SUPPORT_BARGE_IN)
         ) and supports_tts_interruption()
-        # Must match the STT stream: see native_rate_output in stt.py.
-        self._native_rate_output = not self._support_barge_in and not bool(
-            config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
+        self._native_rate_output = bool(
+            config.get(CONF_NATIVE_RATE_OUTPUT, DEFAULT_NATIVE_RATE_OUTPUT)
         )
         self._attr_name = self.integration_name
         self._attr_unique_id = f"{entry.entry_id}_tts"
@@ -132,10 +110,11 @@ class GeminiLiveTTS(TextToSpeechEntity):
         language: str,
         options: dict[str, Any] | None = None,
     ) -> TtsAudioType:
-        """Retrieve the cached audio response from hass.data."""
+        """Retrieve the cached audio response from turn store."""
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
-        audio = entry_data[self.turn_store_key].take_audio(message)
-        _LOGGER.warning(
+        turn_store: TurnStore = entry_data[self.turn_store_key]
+        audio = turn_store.take_audio(message)
+        _LOGGER.debug(
             "TTS: async_get_tts_audio called | message=%r | matched_audio=%s",
             message[:80] if message else "(none)",
             len(audio) if isinstance(audio, bytes) else type(audio).__name__,
@@ -146,7 +125,6 @@ class GeminiLiveTTS(TextToSpeechEntity):
         _LOGGER.debug(
             "TTS: No cached audio found; returning silence so the pipeline can finish."
         )
-
         return "wav", self._get_dummy_wav()
 
     async def async_stream_tts_audio(
@@ -167,8 +145,9 @@ class GeminiLiveTTS(TextToSpeechEntity):
                     raise HomeAssistantError(
                         "Barge-in requires 16 kHz, mono, 16-bit PCM WAV playback"
                     )
+
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
-        turn_store = entry_data[self.turn_store_key]
+        turn_store: TurnStore = entry_data[self.turn_store_key]
         try:
             initial_text = await anext(request.message_gen)
         except StopAsyncIteration:
@@ -216,6 +195,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
                     with suppress(asyncio.CancelledError):
                         await drain_task
                 return
+
             buffered_audio = audio or self._get_dummy_wav()
             if self._support_barge_in:
                 with wave.open(io.BytesIO(buffered_audio), "rb") as wav:
@@ -226,7 +206,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
                 return
             yield buffered_audio
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "TTS: async_stream_tts_audio called | message=%r | streaming=%s",
             message[:80] if message else "(none)",
             isinstance(audio, AudioStream),
@@ -235,28 +215,5 @@ class GeminiLiveTTS(TextToSpeechEntity):
 
     def _get_dummy_wav(self) -> bytes:
         """Return 1 second of silence as 16kHz mono 16-bit PCM WAV."""
-        # 16000 samples/sec * 2 bytes/sample * 1 sec = 32000 bytes of zero
         pcm_data = b"\x00" * 32000
         return pcm_to_wav(pcm_data, 16000)
-
-
-class GPTRealtimeTTS(GeminiLiveTTS):
-    """Play native audio produced by the GPT Realtime turn."""
-
-    integration_name = "GPT Realtime"
-
-
-class QwenRealtimeTTS(GeminiLiveTTS):
-    """Play the native 24 kHz Qwen audio using the shared TTS handoff."""
-
-    integration_name = "Qwen Realtime"
-
-    supported_language_codes = QWEN_SUPPORTED_LANGUAGES
-
-
-class ElevenLabsAgentsTTS(GeminiLiveTTS):
-    """Play the ElevenLabs agent's 24 kHz voice using the shared TTS handoff."""
-
-    integration_name = "ElevenLabs Agents"
-
-    supported_language_codes = ELEVENLABS_SUPPORTED_LANGUAGES
