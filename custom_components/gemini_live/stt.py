@@ -126,9 +126,6 @@ class GeminiLiveSTT(stt.SpeechToTextEntity):
         native_rate_output = bool(
             config.get(CONF_NATIVE_RATE_OUTPUT, DEFAULT_NATIVE_RATE_OUTPUT)
         )
-        support_barge_in = bool(
-            config.get(CONF_SUPPORT_BARGE_IN, DEFAULT_SUPPORT_BARGE_IN)
-        ) and supports_tts_interruption()
         response_timeout = float(
             config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
         )
@@ -155,201 +152,220 @@ class GeminiLiveSTT(stt.SpeechToTextEntity):
         response_audio_stream = AudioStream()
         response_audio_resampler = PCM24kTo16kStreamResampler()
         response_text_stream = TextStream()
-        result_future = asyncio.Future[SpeechResult]()
         first_audio = asyncio.Event()
-
         input_transcript_parts: list[str] = []
         fallback_user_text = f"{self.tts_placeholder} {turn_id}"
 
         last_audio_activity = time.monotonic()
         audio_received = False
         client_session = async_get_clientsession(self.hass)
+        session_ready = asyncio.Event()
+        session_error: list[Exception] = []
 
-        try:
-            async with client_session.ws_connect(
-                ws_url, heartbeat=15.0, autoclose=True
-            ) as ws:
-                _LOGGER.debug("[turn=%s] WebSocket connected to backend", turn_id)
+        async def run_websocket_turn() -> None:
+            """Manage the full-duplex WebSocket session independently of the STT return."""
+            nonlocal last_audio_activity, audio_received
+            try:
+                async with client_session.ws_connect(
+                    ws_url, heartbeat=15.0, autoclose=True
+                ) as ws:
+                    _LOGGER.debug("[turn=%s] WebSocket connected to backend", turn_id)
+                    session_ready.set()
 
-                async def send_audio() -> None:
-                    try:
-                        audio_buffer = bytearray()
-                        first_chunk = True
-                        async for chunk in stream:
-                            if not chunk:
+                    async def send_audio() -> None:
+                        try:
+                            audio_buffer = bytearray()
+                            first_chunk = True
+                            async for chunk in stream:
+                                if not chunk:
                                 continue
-                            if first_chunk:
-                                first_chunk = False
-                                if chunk[:4] == b"RIFF":
-                                    data_offset = chunk.find(b"data")
-                                    if data_offset != -1:
-                                        chunk = chunk[data_offset + 8 :]
+                                if first_chunk:
+                                    first_chunk = False
+                                    if chunk[:4] == b"RIFF":
+                                        data_offset = chunk.find(b"data")
+                                        if data_offset != -1:
+                                            chunk = chunk[data_offset + 8 :]
 
-                            audio_buffer.extend(chunk)
-                            while len(audio_buffer) >= OPTIMAL_STREAM_CHUNK_SIZE:
-                                send_chunk = bytes(
-                                    audio_buffer[:OPTIMAL_STREAM_CHUNK_SIZE]
-                                )
-                                del audio_buffer[:OPTIMAL_STREAM_CHUNK_SIZE]
-                                await ws.send_bytes(send_chunk)
+                                audio_buffer.extend(chunk)
+                                while len(audio_buffer) >= OPTIMAL_STREAM_CHUNK_SIZE:
+                                    send_chunk = bytes(
+                                        audio_buffer[:OPTIMAL_STREAM_CHUNK_SIZE]
+                                    )
+                                    del audio_buffer[:OPTIMAL_STREAM_CHUNK_SIZE]
+                                    await ws.send_bytes(send_chunk)
 
-                        if audio_buffer:
-                            await ws.send_bytes(bytes(audio_buffer))
-                        _LOGGER.debug("[turn=%s] Finished sending microphone audio", turn_id)
-                    except (asyncio.CancelledError, aiohttp.ClientError):
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        _LOGGER.warning("[turn=%s] Error in send_audio: %s", turn_id, exc)
-                        raise
+                            if audio_buffer:
+                                await ws.send_bytes(bytes(audio_buffer))
 
-                async def receive_responses() -> None:
-                    nonlocal last_audio_activity, audio_received
-                    try:
-                        async for msg in ws:
-                            if msg.type == aiohttp.WSMsgType.BINARY:
-                                if not msg.data:
-                                    continue
-                                audio_received = True
-                                last_audio_activity = time.monotonic()
-                                if not first_audio.is_set():
-                                    first_audio.set()
-
-                                pcm_chunk = (
-                                    msg.data
-                                    if native_rate_output
-                                    else response_audio_resampler.process(msg.data)
-                                )
-                                await response_audio_stream.add_chunk(pcm_chunk)
-
-                            elif msg.type == aiohttp.WSMsgType.TEXT:
-                                try:
-                                    data = json.loads(msg.data)
-                                    if data.get("type") == "transcript":
-                                        speaker = data.get("speaker")
-                                        text_val = (
-                                            data.get("text")
-                                            or data.get("transcript")
-                                            or ""
-                                        )
-                                        if speaker == "user":
-                                            input_transcript_parts.append(text_val)
-                                        elif speaker == "assistant":
-                                            response_text_stream.add_chunk(text_val)
-                                except Exception:  # noqa: BLE001
-                                    pass
-
-                            elif msg.type in (
-                                aiohttp.WSMsgType.CLOSED,
-                                aiohttp.WSMsgType.CLOSING,
-                                aiohttp.WSMsgType.ERROR,
-                            ):
-                                _LOGGER.debug(
-                                    "[turn=%s] WebSocket closed by server: %s",
-                                    turn_id,
-                                    msg.type,
-                                )
-                                break
-                    finally:
-                        if not native_rate_output:
-                            await response_audio_stream.add_chunk(
-                                response_audio_resampler.flush()
-                            )
-
-                async def publish_streaming_turn() -> None:
-                    """Release the pipeline immediately once the live model starts producing audio."""
-                    await first_audio.wait()
-                    # Do not wait for transcripts: if already received, send it; otherwise use fallback
-                    user_text = (
-                        "".join(input_transcript_parts).strip() or fallback_user_text
-                    )
-                    tts_message = f"{self.tts_placeholder} {turn_id}"
-
-                    turn_store.add_voice_turn(
-                        PipelineTurn(
-                            conversation_id=conversation_id,
-                            user_text=user_text,
-                            assistant_text=tts_message,
-                            audio=response_audio_stream,
-                            assistant_text_stream=response_text_stream,
-                        )
-                    )
-                    if not result_future.done():
-                        result_future.set_result(
-                            SpeechResult(user_text, SpeechResultState.SUCCESS)
-                        )
-                    _LOGGER.debug(
-                        "[turn=%s] Released streaming turn to Conversation & TTS; user_transcript=%r",
-                        turn_id,
-                        user_text[:80],
-                    )
-
-                send_task = asyncio.create_task(send_audio())
-                receive_task = asyncio.create_task(receive_responses())
-                publish_task = asyncio.create_task(publish_streaming_turn())
-
-                try:
-                    # Wait for microphone audio sending to complete
-                    await send_task
-
-                    # Wait for model audio to begin
-                    try:
-                        await asyncio.wait_for(
-                            first_audio.wait(), timeout=response_timeout
-                        )
-                    except TimeoutError:
-                        _LOGGER.warning(
-                            "[turn=%s] Timeout waiting for model audio response",
-                            turn_id,
-                        )
-                        if not result_future.done():
-                            result_future.set_result(
-                                SpeechResult("", SpeechResultState.ERROR)
-                            )
-                        return await result_future
-
-                    # Monitor for completion of response audio via packet inactivity
-                    while not receive_task.done():
-                        # If audio was received and 1.2s has passed with no further audio, turn is done
-                        if audio_received and (
-                            time.monotonic() - last_audio_activity > 1.2
-                        ):
                             _LOGGER.debug(
-                                "[turn=%s] Audio inactivity detected; turn complete",
+                                "[turn=%s] Microphone stream ended. Streaming silence for VAD...",
                                 turn_id,
                             )
-                            break
-                        await asyncio.sleep(0.05)
+                            # Keep streaming silence until Gemini starts responding
+                            # so Gemini's Voice Activity Detection detects the end of speech.
+                            silence_frame = b"\x00" * OPTIMAL_STREAM_CHUNK_SIZE
+                            silence_deadline = time.monotonic() + 2.5
+                            while (
+                                not first_audio.is_set()
+                                and time.monotonic() < silence_deadline
+                                and not ws.closed
+                            ):
+                                await ws.send_bytes(silence_frame)
+                                await asyncio.sleep(0.04)
 
-                finally:
-                    response_audio_stream.finish()
-                    response_text_stream.finish()
-                    if not receive_task.done():
-                        receive_task.cancel()
+                            _LOGGER.debug("[turn=%s] Audio sender completed", turn_id)
+                        except (asyncio.CancelledError, aiohttp.ClientError):
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.warning("[turn=%s] Error in send_audio: %s", turn_id, exc)
+                            raise
+
+                    async def receive_responses() -> None:
+                        nonlocal last_audio_activity, audio_received
+                        try:
+                            async for msg in ws:
+                                if msg.type == aiohttp.WSMsgType.BINARY:
+                                    if not msg.data:
+                                        continue
+                                    audio_received = True
+                                    last_audio_activity = time.monotonic()
+                                    if not first_audio.is_set():
+                                        first_audio.set()
+
+                                    pcm_chunk = (
+                                        msg.data
+                                        if native_rate_output
+                                        else response_audio_resampler.process(msg.data)
+                                    )
+                                    await response_audio_stream.add_chunk(pcm_chunk)
+
+                                elif msg.type == aiohttp.WSMsgType.TEXT:
+                                    try:
+                                        data = json.loads(msg.data)
+                                        if data.get("type") == "transcript":
+                                            speaker = data.get("speaker")
+                                            text_val = (
+                                                data.get("text")
+                                                or data.get("transcript")
+                                                or ""
+                                            )
+                                            if speaker == "user":
+                                                input_transcript_parts.append(text_val)
+                                            elif speaker == "assistant":
+                                                response_text_stream.add_chunk(text_val)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+
+                                elif msg.type in (
+                                    aiohttp.WSMsgType.CLOSED,
+                                    aiohttp.WSMsgType.CLOSING,
+                                    aiohttp.WSMsgType.ERROR,
+                                ):
+                                    _LOGGER.debug(
+                                        "[turn=%s] WebSocket closed by server: %s",
+                                        turn_id,
+                                        msg.type,
+                                    )
+                                    break
+                        finally:
+                            if not native_rate_output:
+                                await response_audio_stream.add_chunk(
+                                    response_audio_resampler.flush()
+                                )
+
+                    send_task = asyncio.create_task(send_audio())
+                    receive_task = asyncio.create_task(receive_responses())
+
+                    try:
+                        # Monitor receive_task and detect assistant completion via audio inactivity
+                        while not receive_task.done():
+                            if audio_received and (
+                                time.monotonic() - last_audio_activity > 1.2
+                            ):
+                                _LOGGER.debug(
+                                    "[turn=%s] Model speech ended (audio inactivity); closing turn",
+                                    turn_id,
+                                )
+                                break
+                            await asyncio.sleep(0.05)
+                    finally:
+                        send_task.cancel()
                         with suppress(asyncio.CancelledError):
-                            await receive_task
-                    publish_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await publish_task
+                            await send_task
+                        if not receive_task.done():
+                            receive_task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await receive_task
+
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.exception("[turn=%s] Error in WebSocket session: %s", turn_id, exc)
+                session_error.append(exc)
+            finally:
+                response_audio_stream.finish()
+                response_text_stream.finish()
+                session_ready.set()
+
+        # Start the full-duplex session as a background task
+        session_task = getattr(self.hass, "async_create_background_task", None)
+        if session_task is not None:
+            turn_task = self.hass.async_create_background_task(
+                run_websocket_turn(), f"gemini_live_turn_{turn_id}"
+            )
+        else:
+            turn_task = asyncio.create_task(run_websocket_turn())
+
+        try:
+            # Wait for connection to be established
+            await session_ready.wait()
+            if session_error:
+                raise session_error[0]
+
+            # Wait for Gemini Live to respond with the first audio chunk
+            try:
+                await asyncio.wait_for(first_audio.wait(), timeout=response_timeout)
+            except TimeoutError:
+                _LOGGER.warning(
+                    "[turn=%s] Timeout waiting for model audio response",
+                    turn_id,
+                )
+                turn_task.cancel()
+                return SpeechResult("", SpeechResultState.ERROR)
+
+            # Zero-latency transcript handoff:
+            # If transcript arrived with or before first audio, send it.
+            # Otherwise use fallback token immediately so audio is not delayed.
+            user_text = (
+                "".join(input_transcript_parts).strip() or fallback_user_text
+            )
+            tts_message = f"{self.tts_placeholder} {turn_id}"
+
+            turn_store.add_voice_turn(
+                PipelineTurn(
+                    conversation_id=conversation_id,
+                    user_text=user_text,
+                    assistant_text=tts_message,
+                    audio=response_audio_stream,
+                    assistant_text_stream=response_text_stream,
+                )
+            )
+
+            _LOGGER.debug(
+                "[turn=%s] STT stage released to Conversation & TTS; user_transcript=%r",
+                turn_id,
+                user_text[:80],
+            )
+            return SpeechResult(user_text, SpeechResultState.SUCCESS)
 
         except asyncio.CancelledError:
-            _LOGGER.debug("[turn=%s] Turn cancelled (barge-in or interrupted)", turn_id)
+            _LOGGER.debug("[turn=%s] Turn cancelled (barge-in)", turn_id)
+            turn_task.cancel()
             response_audio_stream.interrupt()
             response_audio_stream.finish()
             response_text_stream.finish()
             raise
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.exception("[turn=%s] Failed during voice turn: %s", turn_id, exc)
+            _LOGGER.exception("[turn=%s] STT processing failed: %s", turn_id, exc)
+            turn_task.cancel()
             response_audio_stream.finish()
             response_text_stream.finish()
-            if not result_future.done():
-                result_future.set_result(SpeechResult("", SpeechResultState.ERROR))
-
-        if not result_future.done():
-            user_text = (
-                "".join(input_transcript_parts).strip() or fallback_user_text
-            )
-            result_future.set_result(
-                SpeechResult(user_text, SpeechResultState.SUCCESS)
-            )
-
-        return await result_future
+            return SpeechResult("", SpeechResultState.ERROR)
