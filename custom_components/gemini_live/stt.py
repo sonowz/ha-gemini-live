@@ -178,7 +178,7 @@ class GeminiLiveSTT(stt.SpeechToTextEntity):
                             first_chunk = True
                             async for chunk in stream:
                                 if not chunk:
-                                continue
+                                    continue
                                 if first_chunk:
                                     first_chunk = False
                                     if chunk[:4] == b"RIFF":
