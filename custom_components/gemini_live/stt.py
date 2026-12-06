@@ -280,7 +280,7 @@ class GeminiLiveSTT(stt.SpeechToTextEntity):
                         # Monitor receive_task and detect assistant completion via audio inactivity
                         while not receive_task.done():
                             if audio_received and (
-                                time.monotonic() - last_audio_activity > 5.0
+                                time.monotonic() - last_audio_activity > 10.0
                             ):
                                 _LOGGER.debug(
                                     "[turn=%s] Model speech ended (audio inactivity); closing turn",
