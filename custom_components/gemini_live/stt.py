@@ -204,7 +204,7 @@ class GeminiLiveSTT(stt.SpeechToTextEntity):
                             # Keep streaming silence until Gemini starts responding
                             # so Gemini's Voice Activity Detection detects the end of speech.
                             silence_frame = b"\x00" * OPTIMAL_STREAM_CHUNK_SIZE
-                            silence_deadline = time.monotonic() + 2.5
+                            silence_deadline = time.monotonic() + 5.0
                             while (
                                 not first_audio.is_set()
                                 and time.monotonic() < silence_deadline
@@ -280,7 +280,7 @@ class GeminiLiveSTT(stt.SpeechToTextEntity):
                         # Monitor receive_task and detect assistant completion via audio inactivity
                         while not receive_task.done():
                             if audio_received and (
-                                time.monotonic() - last_audio_activity > 1.2
+                                time.monotonic() - last_audio_activity > 5.0
                             ):
                                 _LOGGER.debug(
                                     "[turn=%s] Model speech ended (audio inactivity); closing turn",
